@@ -252,6 +252,9 @@ async function main() {
 
   ensurePythonSupportFiles();
   const agent = path.join(__dirname, "remote.py");
+  if (!fs.existsSync(agent)) {
+    throw new Error("remote.py was not created.");
+  }
 
   console.log("Starting Python Agent...");
   const child = spawn(python, ["-u", agent], {
@@ -261,6 +264,18 @@ async function main() {
     env: pythonEnv(),
     windowsHide: false,
   });
+
+  await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("spawn", resolve);
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  if (child.exitCode != null) {
+    throw new Error("Python Agent exited immediately.");
+  }
+
+  console.log("Python Agent is running. PID " + child.pid);
   child.unref();
   process.exit(0);
 }
