@@ -862,6 +862,10 @@ let currentMonitor = null;
 let mouseEnabled = false;
 let keyboardEnabled = false;
 let reconnectTimer = null;
+let pingTimer = null;
+let lastPongAt = 0;
+let hubGeneration = 0;
+let shuttingDown = false;
 const agentId = sessionId();
 const agentName = os.hostname();
 
@@ -878,14 +882,23 @@ function startStream() {
   streaming = true;
 
   const tick = async () => {
-    if (!streaming || !socket || socket.readyState !== WebSocket.OPEN) {
+    if (!streaming) {
+      return;
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      streamTimer = setTimeout(tick, FRAME_INTERVAL_MS);
       return;
     }
 
     try {
       if (socket.bufferedAmount < 1_500_000) {
         const requestedId = currentMonitorId;
-        const frame = await captureMonitor(requestedId);
+        const frame = await Promise.race([
+          captureMonitor(requestedId),
+          new Promise((_, reject) => {
+            setTimeout(() => reject(new Error("Capture timed out.")), 4000);
+          }),
+        ]);
         if (currentMonitorId === requestedId && streaming && socket && socket.readyState === WebSocket.OPEN) {
           currentMonitor = frame.monitor;
           socket.send(frame.jpeg);
@@ -1015,7 +1028,48 @@ function handleHubMessage(message) {
   }
 }
 
+function stopPing() {
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+}
+
+function startPing(ws) {
+  stopPing();
+  lastPongAt = Date.now();
+  pingTimer = setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    if (Date.now() - lastPongAt > 40000) {
+      ws.close();
+      return;
+    }
+    sendJson(ws, { type: "ping" });
+    try {
+      ws.ping();
+    } catch {
+      // Some hubs only answer JSON pings.
+    }
+  }, 10000);
+}
+
+function scheduleReconnect() {
+  if (shuttingDown) {
+    return;
+  }
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connectHub, 500);
+}
+
 function connectHub() {
+  if (shuttingDown) {
+    return;
+  }
+
+  const generation = ++hubGeneration;
+  stopPing();
   if (socket) {
     try {
       socket.close();
@@ -1024,26 +1078,41 @@ function connectHub() {
     }
   }
 
-  socket = new WebSocket(hubWsUrl());
+  const ws = new WebSocket(hubWsUrl());
+  socket = ws;
 
-  socket.on("open", () => {
-    sendJson(socket, {
+  ws.on("open", () => {
+    if (generation !== hubGeneration) {
+      return;
+    }
+    sendJson(ws, {
       type: "register",
       pin: PIN,
       id: agentId,
       name: agentName,
     });
+    startPing(ws);
     console.log("Connected to the session hub.");
   });
 
-  socket.on("message", (raw, isBinary) => {
-    if (isBinary) {
+  ws.on("pong", () => {
+    if (generation === hubGeneration) {
+      lastPongAt = Date.now();
+    }
+  });
+
+  ws.on("message", (raw, isBinary) => {
+    if (generation !== hubGeneration || isBinary) {
       return;
     }
     let message;
     try {
       message = JSON.parse(String(raw));
     } catch {
+      return;
+    }
+    if (message.type === "pong") {
+      lastPongAt = Date.now();
       return;
     }
     if (message.type === "register-fail") {
@@ -1057,14 +1126,17 @@ function connectHub() {
     handleHubMessage(message);
   });
 
-  socket.on("close", () => {
+  ws.on("close", () => {
+    if (generation !== hubGeneration) {
+      return;
+    }
+    stopPing();
     stopStream();
     console.log("Disconnected from the hub. Reconnecting...");
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectHub, 1500);
+    scheduleReconnect();
   });
 
-  socket.on("error", () => {
+  ws.on("error", () => {
     // The close handler reconnects.
   });
 }
@@ -1083,8 +1155,11 @@ console.log("To unlock this PC from the viewer while it is locked, run this once
 console.log("");
 
 function shutdown() {
+  shuttingDown = true;
   stopStream();
+  stopPing();
   clearTimeout(reconnectTimer);
+  hubGeneration += 1;
   if (socket) {
     socket.close();
   }
