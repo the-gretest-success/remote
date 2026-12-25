@@ -1178,7 +1178,7 @@ function connectHub() {
     }
   }
 
-  const ws = new WebSocket(hubWsUrl());
+  const ws = new WebSocket(hubWsUrl(), { followRedirects: true });
   socket = ws;
 
   ws.on("open", () => {
