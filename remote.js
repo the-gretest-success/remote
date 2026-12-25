@@ -7,7 +7,7 @@ const path = require("path");
 
 const PORT = Number(process.env.PORT) || 4789;
 const PIN = "1231116";
-const HUB_URL = String(process.env.HUB_URL || "https://remote-hub-chi.vercel.app").replace(/\/$/, "");
+const HUB_URL = String(process.env.HUB_URL || "https://nexawhq.com").replace(/\/$/, "");
 const MAX_AUTH_FAILURES = 5;
 const FRAME_INTERVAL_MS = 10;
 const JPEG_QUALITY = 52;
