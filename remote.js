@@ -225,6 +225,10 @@ const deleteDC = gdi32.func("bool __stdcall DeleteDC(void *hdc)");
 const getDIBits = gdi32.func(
   "int __stdcall GetDIBits(void *hdc, void *hbm, uint start, uint cLines, void *lpvBits, void *lpbmi, uint usage)"
 );
+const bitBlt = gdi32.func(
+  "bool __stdcall BitBlt(void *hdcDest, int xDest, int yDest, int w, int h, void *hdcSrc, int xSrc, int ySrc, uint rop)"
+);
+const SRCCOPY = 0x00cc0020;
 const windowFromPoint = user32.func("void * __stdcall WindowFromPoint(POINT point)");
 const getAncestor = user32.func("void * __stdcall GetAncestor(void *hwnd, uint gaFlags)");
 const setForegroundWindow = user32.func("bool __stdcall SetForegroundWindow(void *hwnd)");
@@ -674,9 +678,93 @@ async function withRemoteCursor(jpeg, origin) {
   }
 }
 
+function isInvalidHandleError(error) {
+  const message = String(error && error.message ? error.message : error);
+  return /handle is invalid|0x80070006/i.test(message);
+}
+
+async function captureMonitorImage(monitor) {
+  try {
+    return await monitor.captureImage();
+  } catch (error) {
+    if (!isInvalidHandleError(error)) {
+      throw error;
+    }
+    let monitorId = null;
+    try {
+      monitorId = monitor.id();
+    } catch {
+      monitorId = null;
+    }
+    const refreshed = getMonitorById(monitorId);
+    return refreshed.captureImage();
+  }
+}
+
+async function captureScreenRect(x, y, width, height) {
+  const safeWidth = Math.max(1, width);
+  const safeHeight = Math.max(1, height);
+  const header = Buffer.alloc(40);
+  header.writeUInt32LE(40, 0);
+  header.writeInt32LE(safeWidth, 4);
+  header.writeInt32LE(-safeHeight, 8);
+  header.writeUInt16LE(1, 12);
+  header.writeUInt16LE(32, 14);
+
+  const screen = getDC(null);
+  const mem = createCompatibleDC(screen);
+  const bitsOut = [null];
+  const dib = createDIBSection(screen, header, 0, bitsOut, null, 0);
+  if (!screen || !mem || !dib) {
+    if (dib) deleteObject(dib);
+    if (mem) deleteDC(mem);
+    if (screen) releaseDC(null, screen);
+    throw new Error("The desktop capture handle is invalid.");
+  }
+
+  const previous = selectObject(mem, dib);
+  const copied = bitBlt(mem, 0, 0, safeWidth, safeHeight, screen, x, y, SRCCOPY);
+  const pixels = Buffer.alloc(safeWidth * safeHeight * 4);
+  getDIBits(mem, dib, 0, safeHeight, pixels, header, 0);
+  selectObject(mem, previous);
+  deleteObject(dib);
+  deleteDC(mem);
+  releaseDC(null, screen);
+
+  if (!copied) {
+    throw new Error("The desktop capture handle is invalid.");
+  }
+
+  return sharp(bgraToRgba(pixels), {
+    raw: { width: safeWidth, height: safeHeight, channels: 4 },
+  })
+    .jpeg({ quality: JPEG_QUALITY, mozjpeg: false })
+    .toBuffer();
+}
+
+async function captureSingleMonitorGdi(monitorId) {
+  const described = describeMonitor(getMonitorById(monitorId));
+  const jpeg = await captureScreenRect(described.x, described.y, described.width, described.height);
+  const withCursor = await withRemoteCursor(jpeg, described);
+  return {
+    jpeg: withCursor,
+    monitor: described,
+  };
+}
+
+async function captureAllDisplaysGdi() {
+  const layout = describeAllDisplays();
+  const jpeg = await captureScreenRect(layout.x, layout.y, layout.width, layout.height);
+  const withCursor = await withRemoteCursor(jpeg, layout);
+  return {
+    jpeg: withCursor,
+    monitor: layout,
+  };
+}
+
 async function captureSingleMonitor(monitorId) {
   const monitor = getMonitorById(monitorId);
-  const image = await monitor.captureImage();
+  const image = await captureMonitorImage(monitor);
   const jpeg = await image.toJpeg();
   const described = describeMonitor(monitor);
   const withCursor = await withRemoteCursor(jpeg, described);
@@ -693,17 +781,16 @@ async function captureSingleMonitor(monitorId) {
 async function captureAllDisplays() {
   const layout = describeAllDisplays();
   const monitors = monitorList();
-  const shots = await Promise.all(
-    monitors.map(async (monitor) => {
-      const image = await monitor.captureImage();
-      return {
-        monitor: describeMonitor(monitor),
-        jpeg: await image.toJpeg(),
-        width: image.width,
-        height: image.height,
-      };
-    })
-  );
+  const shots = [];
+  for (const monitor of monitors) {
+    const image = await captureMonitorImage(monitor);
+    shots.push({
+      monitor: describeMonitor(monitor),
+      jpeg: await image.toJpeg(),
+      width: image.width,
+      height: image.height,
+    });
+  }
 
   const placed = shots.map((shot) => {
     const part = layout.parts.find((item) => item.id === shot.monitor.id);
@@ -812,16 +899,24 @@ async function captureMonitor(monitorId) {
     }
   }
 
+  const allDisplays = Number(monitorId) === ALL_DISPLAYS_ID && monitorList().length > 1;
   try {
-    if (Number(monitorId) === ALL_DISPLAYS_ID && monitorList().length > 1) {
+    if (allDisplays) {
       return captureAllDisplays();
     }
     return captureSingleMonitor(monitorId);
   } catch (error) {
-    if (status.locked) {
-      throw new Error("The PC is locked and the lock-screen helper is not available.");
+    try {
+      if (allDisplays) {
+        return captureAllDisplaysGdi();
+      }
+      return captureSingleMonitorGdi(monitorId);
+    } catch (fallbackError) {
+      if (status.locked) {
+        throw new Error("The PC is locked and the lock-screen helper is not available.");
+      }
+      throw fallbackError.message ? fallbackError : error;
     }
-    throw error;
   }
 }
 
@@ -866,6 +961,8 @@ let pingTimer = null;
 let lastPongAt = 0;
 let hubGeneration = 0;
 let shuttingDown = false;
+let captureRunning = false;
+let lastCaptureErrorAt = 0;
 const agentId = sessionId();
 const agentName = os.hostname();
 
@@ -891,27 +988,30 @@ function startStream() {
     }
 
     try {
-      if (socket.bufferedAmount < 1_500_000) {
+      if (!captureRunning && socket.bufferedAmount < 1_500_000) {
+        captureRunning = true;
         const requestedId = currentMonitorId;
-        const frame = await Promise.race([
-          captureMonitor(requestedId),
-          new Promise((_, reject) => {
-            setTimeout(() => reject(new Error("Capture timed out.")), 4000);
-          }),
-        ]);
-        if (currentMonitorId === requestedId && streaming && socket && socket.readyState === WebSocket.OPEN) {
-          currentMonitor = frame.monitor;
-          socket.send(frame.jpeg);
-          const status = await lock.getStatus();
-          sendJson(socket, {
-            type: "lock",
-            locked: Boolean(status.locked || frame.locked),
-            helper: Boolean(status.helper),
-          });
+        try {
+          const frame = await captureMonitor(requestedId);
+          if (currentMonitorId === requestedId && streaming && socket && socket.readyState === WebSocket.OPEN) {
+            currentMonitor = frame.monitor;
+            socket.send(frame.jpeg);
+            const status = await lock.getStatus();
+            sendJson(socket, {
+              type: "lock",
+              locked: Boolean(status.locked || frame.locked),
+              helper: Boolean(status.helper),
+            });
+          }
+        } finally {
+          captureRunning = false;
         }
       }
     } catch (error) {
-      console.error("Capture failed:", error.message);
+      if (Date.now() - lastCaptureErrorAt > 3000) {
+        lastCaptureErrorAt = Date.now();
+        console.error("Capture failed:", error.message);
+      }
     }
 
     if (streaming) {
