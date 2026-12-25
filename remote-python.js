@@ -198,6 +198,20 @@ function modulesReady(python) {
   return result.status === 0;
 }
 
+function verifyPythonAgent(python, agent) {
+  const result = run(python, ["-c", "import remote"], {
+    cwd: __dirname,
+    env: pythonEnv(),
+  });
+  if (result.status !== 0) {
+    const detail = String(result.stderr || result.stdout || "").trim();
+    throw new Error(detail || "remote.py failed to start.");
+  }
+  if (!fs.existsSync(agent)) {
+    throw new Error("remote.py was not created.");
+  }
+}
+
 function ensurePip(python) {
   const pip = run(python, ["-m", "pip", "--version"], { env: pythonEnv() });
   if (pip.status === 0) {
@@ -252,32 +266,21 @@ async function main() {
 
   ensurePythonSupportFiles();
   const agent = path.join(__dirname, "remote.py");
-  if (!fs.existsSync(agent)) {
-    throw new Error("remote.py was not created.");
-  }
+  verifyPythonAgent(python, agent);
 
   console.log("Starting Python Agent...");
   const child = spawn(python, ["-u", agent], {
     cwd: __dirname,
-    detached: true,
     stdio: "inherit",
     env: pythonEnv(),
     windowsHide: false,
   });
 
-  await new Promise((resolve, reject) => {
+  const exitCode = await new Promise((resolve, reject) => {
     child.once("error", reject);
-    child.once("spawn", resolve);
+    child.once("exit", (code) => resolve(code == null ? 1 : code));
   });
-
-  await new Promise((resolve) => setTimeout(resolve, 800));
-  if (child.exitCode != null) {
-    throw new Error("Python Agent exited immediately.");
-  }
-
-  console.log("Python Agent is running. PID " + child.pid);
-  child.unref();
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 main().catch((error) => {
