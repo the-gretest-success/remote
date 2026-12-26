@@ -1,4 +1,4 @@
-const { spawnSync } = require("child_process");
+const { spawnSync, spawn } = require("child_process");
 const fs = require("fs");
 const https = require("https");
 const path = require("path");
@@ -230,19 +230,27 @@ function pythonAgentPid(agent) {
 }
 
 function startPythonAgent(python, agent) {
-  const result = spawnSync(
-    process.env.ComSpec || "cmd.exe",
-    ["/d", "/c", "start", "Remote Control Agent", "/D", __dirname, python, "-u", agent],
-    {
+  return new Promise((resolve, reject) => {
+    const child = spawn(python, ["-u", agent], {
       cwd: __dirname,
+      windowsHide: false,
+      stdio: "inherit",
       env: pythonEnv(),
-      windowsHide: true,
-      stdio: "ignore",
-    }
-  );
-  if (result.error || result.status !== 0) {
-    throw new Error("Failed to start the Python Agent.");
-  }
+    });
+
+    child.once("error", (error) => {
+      reject(error);
+    });
+
+    child.once("spawn", () => {
+      console.log("Python Agent process started. PID:", child.pid);
+      resolve(child);
+    });
+
+    child.once("exit", (code, signal) => {
+      console.log("Python Agent exited:", { code, signal });
+    });
+  });
 }
 
 async function waitForPythonAgent(agent) {
@@ -313,10 +321,10 @@ async function main() {
   verifyPythonAgent(python, agent);
 
   console.log("Starting Python Agent...");
-  startPythonAgent(python, agent);
+  const child = await startPythonAgent(python, agent);
+  console.log("Python Agent is running. PID:", child.pid);
   const pid = await waitForPythonAgent(agent);
   console.log("Python Agent is running. PID " + pid);
-  console.log("Keep the Remote Control Agent window open.");
   process.exit(0);
 }
 
