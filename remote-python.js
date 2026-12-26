@@ -230,25 +230,37 @@ function pythonAgentPid(agent) {
 }
 
 function startPythonAgent(python, agent) {
+  const existing = pythonAgentPid(agent);
+  if (existing) {
+    return Promise.resolve({ pid: Number(existing) });
+  }
+
+  const logPath = path.join(__dirname, "remote-python.log");
+  const logFd = fs.openSync(logPath, "a");
+  fs.writeSync(logFd, `\n[${new Date().toISOString()}] starting ${python} -u ${agent}\n`);
+
   return new Promise((resolve, reject) => {
     const child = spawn(python, ["-u", agent], {
       cwd: __dirname,
-      windowsHide: false,
-      stdio: "inherit",
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", logFd, logFd],
       env: pythonEnv(),
     });
 
     child.once("error", (error) => {
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        // The log file may already be closed.
+      }
       reject(error);
     });
 
     child.once("spawn", () => {
+      child.unref();
       console.log("Python Agent process started. PID:", child.pid);
       resolve(child);
-    });
-
-    child.once("exit", (code, signal) => {
-      console.log("Python Agent exited:", { code, signal });
     });
   });
 }
@@ -321,10 +333,17 @@ async function main() {
   verifyPythonAgent(python, agent);
 
   console.log("Starting Python Agent...");
-  const child = await startPythonAgent(python, agent);
-  console.log("Python Agent is running. PID:", child.pid);
+  await startPythonAgent(python, agent);
   const pid = await waitForPythonAgent(agent);
-  console.log("Python Agent is running. PID " + pid);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const stillRunning = pythonAgentPid(agent);
+  if (!stillRunning) {
+    const logPath = path.join(__dirname, "remote-python.log");
+    const detail = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).slice(-20).join("\n") : "";
+    throw new Error(detail || "Python Agent exited immediately.");
+  }
+  console.log("Python Agent is running. PID " + stillRunning);
+  console.log("Logs: " + path.join(__dirname, "remote-python.log"));
   process.exit(0);
 }
 
