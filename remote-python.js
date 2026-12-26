@@ -1,4 +1,4 @@
-const { spawn, spawnSync } = require("child_process");
+const { spawnSync } = require("child_process");
 const fs = require("fs");
 const https = require("https");
 const path = require("path");
@@ -212,6 +212,50 @@ function verifyPythonAgent(python, agent) {
   }
 }
 
+function pythonAgentPid(agent) {
+  const result = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'python.exe' -and $_.CommandLine -like '*remote.py*' } | Select-Object -ExpandProperty ProcessId",
+    ],
+    { encoding: "utf8", windowsHide: true }
+  );
+  const pids = String(result.stdout || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return pids.length ? pids[pids.length - 1] : null;
+}
+
+function startPythonAgent(python, agent) {
+  const result = spawnSync(
+    process.env.ComSpec || "cmd.exe",
+    ["/d", "/c", "start", "Remote Control Agent", "/D", __dirname, python, "-u", agent],
+    {
+      cwd: __dirname,
+      env: pythonEnv(),
+      windowsHide: true,
+      stdio: "ignore",
+    }
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error("Failed to start the Python Agent.");
+  }
+}
+
+async function waitForPythonAgent(agent) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const pid = pythonAgentPid(agent);
+    if (pid) {
+      return pid;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error("Python Agent did not start.");
+}
+
 function ensurePip(python) {
   const pip = run(python, ["-m", "pip", "--version"], { env: pythonEnv() });
   if (pip.status === 0) {
@@ -269,18 +313,11 @@ async function main() {
   verifyPythonAgent(python, agent);
 
   console.log("Starting Python Agent...");
-  const child = spawn(python, ["-u", agent], {
-    cwd: __dirname,
-    stdio: "inherit",
-    env: pythonEnv(),
-    windowsHide: false,
-  });
-
-  const exitCode = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code) => resolve(code == null ? 1 : code));
-  });
-  process.exit(exitCode);
+  startPythonAgent(python, agent);
+  const pid = await waitForPythonAgent(agent);
+  console.log("Python Agent is running. PID " + pid);
+  console.log("Keep the Remote Control Agent window open.");
+  process.exit(0);
 }
 
 main().catch((error) => {
